@@ -39,8 +39,11 @@ BREAK_MARKER = "只返回句子编号"
 
 _CHUNK_CHARS = 800  # small enough to redo quickly, and well inside the model's context
 _ATTEMPTS = 2
+_MIN_SPLIT_CHARS = 150  # a piece of this size or less is not cut further
 _MIN_PARAGRAPH_CHARS = 40
 _MAX_PARAGRAPH_CHARS = 350  # longer reads as a wall of text
+_PARAGRAPH_TOLERANCE = 10  # a sentence or paragraph up to 360 characters is left whole
+_STATE_VERSION = 2  # 1 (no "v" in the file): a failed chunk stood alone, so paragraph runs were numbered around it
 _BREAK_WINDOW_CHARS = 3000
 
 _FILLERS = frozenset("嗯呃啊呢哦额唉哎呀嘛哈")
@@ -71,6 +74,11 @@ _PROMPT = (
     "4. 指代 AI、软件、工具、模型时用“它”，不用“他”；\n"
     "5. 除以上几点，逐字保留原文的每一句话和说话顺序，不得总结、概括、改写、合并或增加任何内容。\n"
     "不要加标题、列表或任何格式。直接返回处理后的正文，不要任何说明或前缀。"
+)
+_PUNCT_PROMPT = (
+    "下面是一段没有标点的讲课转录稿。你只做一件事：加标点符号（逗号、句号、问号等）并断句。\n"
+    "不改、不增、不删、不换任何一个字，不翻译，英文单词、数字和大小写都保持原样；"
+    "不要加标题、列表或任何格式。直接返回加了标点的正文，不要任何说明或前缀。"
 )
 _TERMS_NOTE = "\n本课的常用词：{terms}。转录里读音相同或相近的错字，改成这些词。"
 TIMEOUT_MESSAGE = (
@@ -126,6 +134,41 @@ def is_lossless(original: str, corrected: str) -> bool:
                 return False
             changed += len(real)
     return changed <= limit
+
+
+def same_content(original: str, reply: str) -> bool:
+    """Whether ``reply`` has exactly the letters and digits of ``original``, as written.
+
+    Only punctuation and spaces may differ. Stricter than ``is_lossless`` on purpose: no fixes, no
+    dropped fillers, and no change of case or width (no NFKC, no case folding).
+    """
+    return _alphanumerics(original) == _alphanumerics(reply)
+
+
+def _alphanumerics(text: str) -> str:
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def split_half(chunk: str) -> tuple[str, str] | None:
+    """Cut ``chunk`` into two halves that join back to it exactly, or None if it cannot be cut.
+
+    The cut is the one nearest the middle (the earlier one on a tie) that does not fall inside
+    a run of ASCII letters and digits, so no English word or number is cut in two.
+    """
+    size = len(chunk)
+    legal = [
+        at
+        for at in range(1, size)
+        if not (_is_word_char(chunk[at - 1]) and _is_word_char(chunk[at]))
+    ]
+    if not legal:
+        return None
+    best = min(legal, key=lambda at: (abs(2 * at - size), at))
+    return chunk[:best], chunk[best:]
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
 
 
 def _is_restated(removed: str, text: str) -> bool:
@@ -232,10 +275,54 @@ def parse_breaks(reply: str, sentence_count: int) -> list[int]:
     return sorted(found)
 
 
-def apply_breaks(sentences: list[str], breaks: Iterable[int], min_chars: int, max_chars: int | None = None) -> str:
+def hard_split(sentence: str, limit: int) -> list[str]:
+    """Cut one overlong sentence into nearly equal parts of at most ``limit`` characters; they join back to it.
+
+    No cut falls inside a run of ASCII letters and digits. The one exception is a run longer than
+    ``limit`` itself: it stays whole, in a part longer than ``limit``.
+    """
+    parts: list[str] = []
+    start = 0
+    size = len(sentence)
+    while size - start > limit:
+        remaining = size - start
+        ideal = start + remaining / -(-remaining // limit)
+        legal = [
+            at
+            for at in range(start + 1, start + limit + 1)
+            if not (_is_word_char(sentence[at - 1]) and _is_word_char(sentence[at]))
+        ]
+        if legal:
+            cut = min(legal, key=lambda at: (abs(at - ideal), at))
+        else:
+            cut = next(
+                (
+                    at
+                    for at in range(start + limit + 1, size)
+                    if not (_is_word_char(sentence[at - 1]) and _is_word_char(sentence[at]))
+                ),
+                size,
+            )
+        parts.append(sentence[start:cut])
+        start = cut
+    if start < size or not parts:
+        parts.append(sentence[start:])
+    return parts
+
+
+def apply_breaks(
+    sentences: list[str],
+    breaks: Iterable[int],
+    min_chars: int,
+    max_chars: int | None = None,
+    split_long_sentences: bool = False,
+) -> str:
     """Join sentences, with a blank line after each position that leaves both sides long enough.
 
-    A paragraph still longer than ``max_chars`` is split further at sentence ends.
+    A paragraph still longer than ``max_chars`` is split further at sentence ends. With
+    ``split_long_sentences`` a sentence longer than ``max_chars`` plus a small tolerance is cut too,
+    after the break positions are applied, so the positions keep meaning "after sentence N" and no
+    paragraph is a wall of text.
     """
     groups: list[list[str]] = []
     start = 0
@@ -247,17 +334,20 @@ def apply_breaks(sentences: list[str], breaks: Iterable[int], min_chars: int, ma
             start = position
     groups.append(sentences[start:])
     paragraphs: list[str] = []
+    hard_limit = max_chars + _PARAGRAPH_TOLERANCE if max_chars and split_long_sentences else None
     for group in groups:
-        for part in _split_long(group, max_chars) if max_chars else [group]:
+        if hard_limit:
+            group = [piece for sentence in group for piece in hard_split(sentence, hard_limit)]
+        for part in _split_long(group, max_chars, hard_limit) if max_chars else [group]:
             text = "".join(part).strip()
             if text:
                 paragraphs.append(text)
     return "\n\n".join(paragraphs)
 
 
-def _split_long(group: list[str], max_chars: int) -> list[list[str]]:
+def _split_long(group: list[str], max_chars: int, hard_limit: int | None = None) -> list[list[str]]:
     total = sum(len(s) for s in group)
-    if total <= max_chars:
+    if total <= (hard_limit or max_chars):
         return [group]
     pieces = -(-total // max_chars)  # even sizes read better than one full piece and a stub
     target = total / pieces
@@ -265,7 +355,8 @@ def _split_long(group: list[str], max_chars: int) -> list[list[str]]:
     current: list[str] = []
     size = 0
     for sentence in group:
-        if current and size + len(sentence) > target and len(parts) < pieces - 1:
+        over_target = size + len(sentence) > target and len(parts) < pieces - 1
+        if current and (over_target or (hard_limit and size + len(sentence) > hard_limit)):
             parts.append(current)
             current, size = [], 0
         current.append(sentence)
@@ -366,17 +457,24 @@ class OllamaProofreader:
         # Fixes are looked for in joined lines, so a word split by a line break or a filler is found.
         chunks = [self._fixed(c) for c in chunk_text(cleaned, self.chunk_chars) if content_chars(c)]
         state = _load_state(checkpoint, _fingerprint(chunks, self.chunk_chars))
+        if state.get("v") != _STATE_VERSION:
+            # Saved before failed text took part in paragraphing: positions stored around a failed chunk
+            # count sentences of a different run, so they are asked again. Chunk results are kept as they are.
+            if any(not entry["ok"] for entry in state["chunks"].values()):
+                state["breaks"] = {}
+            state["v"] = _STATE_VERSION
 
         for index, chunk in enumerate(chunks):
             key = str(index)
             if key not in state["chunks"]:
-                state["chunks"][key] = self._proofread_chunk(chunk, model)
+                state["chunks"][key] = self._proofread_chunk(chunk, model, index + 1, len(chunks))
                 atomic_write_json(checkpoint, state)
             on_progress(index + 1, len(chunks))
 
         results = [state["chunks"][str(index)] for index in range(len(chunks))]
-        failed = sum(not item["ok"] for item in results)
-        if chunks and failed == len(chunks):
+        pieces = [piece for item in results for piece in _pieces_of(item)]
+        failed = sum(not piece["ok"] for piece in pieces)
+        if chunks and failed == len(pieces):
             checkpoint.unlink(missing_ok=True)
             raise ProofreadBlocked(
                 "这次校对一段都没有成功，所以没有生成校对稿。文字稿已保存。"
@@ -399,9 +497,63 @@ class OllamaProofreader:
         terms = self._vocabulary.all_terms()
         return _PROMPT + (_TERMS_NOTE.format(terms="、".join(terms)) if terms else "")
 
-    def _proofread_chunk(self, chunk: str, model: str) -> dict:
+    def _proofread_chunk(self, chunk: str, model: str, number: int, total: int) -> dict:
+        """One checkpoint entry: the chunk as a whole, or in pieces after two rejections (PRD).
+
+        ``number`` and ``total`` only label the log lines, which carry positions and outcomes, never text.
+        """
+        parts = self._pieces(chunk, model)
+        _log_outcome(parts, number, total)
+        if len(parts) == 1:
+            return {"text": parts[0]["text"], "ok": parts[0]["ok"]}
+        text = ""
+        for part in parts:
+            text += (" " if _needs_space(text, part["text"]) else "") + part["text"]
+        return {"text": text, "ok": all(part["ok"] for part in parts), "parts": parts}
+
+    def _pieces(self, piece: str, model: str) -> list[dict]:
+        """Proofread ``piece``; if both tries are rejected, each half of it in turn."""
+        text = self._attempts(piece, model)
+        if text is not None:
+            return [{"text": text, "ok": True, "how": "model"}]
+        halves = split_half(piece) if len(piece) > _MIN_SPLIT_CHARS else None
+        if halves is None:
+            return [self._last_resort(piece, model)]
+        return self._pieces(halves[0], model) + self._pieces(halves[1], model)
+
+    def _last_resort(self, piece: str, model: str) -> dict:
+        """A smallest piece the model could not do: one request for punctuation only (PRD).
+
+        An accepted reply is tidied like any other; otherwise the rule-cleaned original stays,
+        counted as not proofread.
+        """
+        reply = self._rescue(piece, model)
+        if reply is not None:
+            return {"text": self._tidy_reply(piece, reply), "ok": True, "how": "rescue"}
+        return {"text": piece, "ok": False, "how": "kept"}
+
+    def _rescue(self, piece: str, model: str) -> str | None:
+        """The raw reply if it only added punctuation to ``piece``, else None. Errors of the service pass through."""
+        prompt = _PUNCT_PROMPT + TEXT_MARKER + piece
+        try:
+            reply = self._ask(lambda: self.client.generate(model, prompt))
+        except _NOT_THIS_CHUNK:
+            raise
+        except OllamaError as exc:
+            logger.warning("Punctuation-only request failed: %s", exc)
+            return None
+        # Judged on the reply as it came, before any tidying could make a changed reply match.
+        if not reply or not reply.strip():
+            return None
+        if any(mark in reply and mark not in piece for mark in _FORMATTING) or not same_content(piece, reply):
+            logger.warning("Punctuation-only request changed the content; rejected")
+            return None
+        return reply
+
+    def _attempts(self, piece: str, model: str) -> str | None:
+        """The tidied reply of the first accepted try, or None. Errors of the service pass through."""
         for attempt in range(_ATTEMPTS):
-            prompt = self._prompt() + (_RETRY_NOTE if attempt else "") + TEXT_MARKER + chunk
+            prompt = self._prompt() + (_RETRY_NOTE if attempt else "") + TEXT_MARKER + piece
             try:
                 reply = self._ask(lambda: self.client.generate(model, prompt))
             except _NOT_THIS_CHUNK:
@@ -409,28 +561,18 @@ class OllamaProofreader:
             except OllamaError as exc:
                 logger.warning("Proofreading attempt %d failed: %s", attempt + 1, exc)
                 continue
-            if reply and is_lossless(chunk, reply):
-                return {"text": self._tidy_reply(chunk, reply), "ok": True}
+            if reply and is_lossless(piece, reply):
+                return self._tidy_reply(piece, reply)
             logger.warning("Proofreading attempt %d changed the content; rejected", attempt + 1)
-        return {"text": chunk, "ok": False}
+        return None
 
     def _paragraphs(self, results: list[dict], model: str, state: dict, checkpoint: Path) -> list[str]:
-        """Consecutive proofread chunks are paragraphed together; a failed one stands alone."""
-        paragraphs: list[str] = []
+        """All the text, failed pieces included, is paragraphed as one run (PRD line 50)."""
         run = ""
-        run_index = 0
         for item in results:
-            if item["ok"]:
-                run += (" " if _needs_space(run, item["text"]) else "") + item["text"]
-                continue
-            if run:
-                paragraphs.append(self._paragraph_run(run, run_index, model, state, checkpoint))
-                run_index += 1
-                run = ""
-            paragraphs.append(item["text"])
-        if run:
-            paragraphs.append(self._paragraph_run(run, run_index, model, state, checkpoint))
-        return paragraphs
+            run += (" " if _needs_space(run, item["text"]) else "") + item["text"]
+        text = self._paragraph_run(run, 0, model, state, checkpoint) if run.strip() else ""
+        return [text] if text else []
 
     def _paragraph_run(self, run: str, run_index: int, model: str, state: dict, checkpoint: Path) -> str:
         sentences = split_sentences(run)
@@ -443,7 +585,9 @@ class OllamaProofreader:
                 atomic_write_json(checkpoint, state)
             breaks.extend(offset + position for position in state["breaks"][key])
             offset += len(window)
-        return apply_breaks(sentences, breaks, _MIN_PARAGRAPH_CHARS, _MAX_PARAGRAPH_CHARS)
+        return apply_breaks(
+            sentences, breaks, _MIN_PARAGRAPH_CHARS, _MAX_PARAGRAPH_CHARS, split_long_sentences=True
+        )
 
     def _window_breaks(self, window: list[str], model: str) -> list[int]:
         if len(window) < 2:
@@ -466,6 +610,25 @@ def _missing_model_message(model: str) -> str:
     )
 
 
+def _log_outcome(parts: list[dict], number: int, total: int) -> None:
+    """How a chunk that needed more than the first two tries ended; a chunk accepted at once logs nothing."""
+    if len(parts) > 1 and any(part["ok"] for part in parts):
+        logger.info("chunk %d/%d recovered by splitting into %d pieces", number, total, len(parts))
+    for position, part in enumerate(parts, start=1):
+        if part["how"] == "rescue":
+            logger.info("chunk %d/%d piece %d/%d rescued by the punctuation-only request", number, total, position, len(parts))
+        elif part["how"] == "kept":
+            logger.warning(
+                "chunk %d/%d piece %d/%d (%d characters) could not be proofread; the original is kept",
+                number, total, position, len(parts), len(part["text"]),
+            )
+
+
+def _pieces_of(entry: dict) -> list[dict]:
+    """The pieces of a checkpoint entry; an entry from before splitting is one piece."""
+    return entry.get("parts") or [entry]
+
+
 def _fingerprint(chunks: list[str], chunk_chars: int) -> str:
     """Covers the text as sent, after the fixes: a changed fix redoes the task, a re-saved encoding does not."""
     sent = "\x00".join(chunks)
@@ -473,7 +636,7 @@ def _fingerprint(chunks: list[str], chunk_chars: int) -> str:
 
 
 def _load_state(checkpoint: Path, fingerprint: str) -> dict:
-    empty = {"fingerprint": fingerprint, "chunks": {}, "breaks": {}}
+    empty = {"fingerprint": fingerprint, "chunks": {}, "breaks": {}, "v": _STATE_VERSION}
     if not checkpoint.exists():
         return empty
     try:

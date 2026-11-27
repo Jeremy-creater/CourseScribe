@@ -456,6 +456,64 @@ def test_slow_proofreading_service_waits_then_resumes_into_one_md(tmp_path):
     assert final.txt_path.read_bytes() == expected_txt
 
 
+def _full_proofreader(fake: FakeOllama) -> OllamaProofreader:
+    return OllamaProofreader(OllamaClient(fake.url, timeout=5.0, unload_timeout=0.5), retry_pause=0)
+
+
+def _good_then_bad_segments() -> list[Segment]:
+    from test_proofread_split import BAD708, GOOD100
+
+    return [Segment(0.0, 1.0, GOOD100), Segment(1.0, 2.0, BAD708)]
+
+
+def test_progress_counts_chunks_even_when_a_chunk_is_proofread_in_pieces(tmp_path):
+    from test_proofread_split import bad_range
+
+    store = JobStore(tmp_path / "state")
+    job = _job(tmp_path, store)
+    seen, on_status = _statuses_by_job()
+    fake = FakeOllama(bad_range)
+    try:
+        _pipeline(
+            store, FakeTranscriber(segments=_good_then_bad_segments()), _full_proofreader(fake), on_status=on_status
+        ).run(job)
+    finally:
+        fake.close()
+    assert [t for t in seen[job.job_id] if t.startswith("正在校对（")] == ["正在校对（第 1/2 段）", "正在校对（第 2/2 段）"]
+
+
+def test_pieces_the_model_could_not_proofread_are_counted_as_pieces_in_the_message(tmp_path):
+    from test_proofread_split import bad_range
+
+    store = JobStore(tmp_path / "state")
+    job = _job(tmp_path, store)
+    fake = FakeOllama(bad_range)
+    try:
+        _pipeline(store, FakeTranscriber(segments=_good_then_bad_segments()), _full_proofreader(fake)).run(job)
+    finally:
+        fake.close()
+    saved = store.load_all()[0]
+    assert (saved.unproofread_chunks, saved.total_chunks) == (8, 2)
+    assert saved.stage is Stage.DONE
+    assert saved.message == "有 8 段没校对，保留了原文。"
+    markdown = saved.md_path.read_text(encoding="utf-8").removeprefix("# 课\n\n")
+    assert content_chars(markdown) == content_chars(segments_to_text(_good_then_bad_segments()))
+
+
+def test_a_run_where_the_model_did_everything_has_no_unproofread_message(tmp_path):
+    from test_proofread_split import echo
+
+    store = JobStore(tmp_path / "state")
+    job = _job(tmp_path, store)
+    fake = FakeOllama(echo)
+    try:
+        _pipeline(store, FakeTranscriber(segments=_good_then_bad_segments()), _full_proofreader(fake)).run(job)
+    finally:
+        fake.close()
+    saved = store.load_all()[0]
+    assert (saved.unproofread_chunks, saved.total_chunks, saved.message) == (0, 2, "")
+
+
 # --- the GPU cannot be used this time ---
 # The real WhisperTranscriber, with stand-ins only for the engine and the graphics driver.
 

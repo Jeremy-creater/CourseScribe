@@ -406,9 +406,15 @@ class TestProofread:
         result = _proofreader(fake, chunk_chars=300).proofread(
             text, "model-a", tmp_path / "c.json", lambda d, t: None
         )
-        assert (result.unproofread_chunks, result.total_chunks) == (2, 3)
+        # PRD line 50: the 300-character chunk is split into two halves of 150 (each tried twice) after its
+        # two whole tries, so it counts as two failed pieces; the 30-character chunk is not split.
+        assert (result.unproofread_chunks, result.total_chunks) == (3, 3)
         assert content_chars(result.markdown) == content_chars(text)
-        assert sum(bad in prompt for prompt in fake.prompts) == 4  # two chunks, two tries each
+        # PRD line 50 again: each smallest piece that failed both tries gets one punctuation-only request
+        # (two halves, plus the 30-character chunk): 2 whole + 2 x (2 + 1) halves + (2 + 1) for the short chunk.
+        # PRD line 50, last point: the failed text now takes part in paragraphing, so the one paragraph
+        # request carries it as well (it used to stand alone and never reached that request): 11 + 1.
+        assert sum(bad in prompt for prompt in fake.prompts) == 12
 
     def test_every_chunk_failing_writes_no_markdown_and_waits(self, service, tmp_path):
         fake = service(lambda prompt: Reply("   "))
@@ -803,7 +809,8 @@ class TestTemporaryServiceErrors:
 
     def test_waiting_after_only_failed_chunks_keeps_the_checkpoint(self, service, tmp_path):
         checkpoint = tmp_path / "c.json"
-        fake = service(three_part_model({"甲": [LOST] * 2, "乙": [SLOW]}))
+        # PRD line 50: three rejected answers (two tries and the punctuation-only request) before it is failed.
+        fake = service(three_part_model({"甲": [LOST] * 3, "乙": [SLOW]}))
         with pytest.raises(ProofreadBlocked) as caught:
             _run(_proofreader(fake, timeout=TIMEOUT, chunk_chars=100), THREE, checkpoint)
         assert str(caught.value) == TIMEOUT_MESSAGE
@@ -1425,16 +1432,19 @@ class TestCutOffReplies:
 
     def test_a_cut_off_answer_that_looks_whole_is_not_proofread(self, service, tmp_path):
         looks_whole = Reply("乙" * 89 + "。", fields=CUT)
-        fake = service(three_part_model({"乙": [looks_whole, looks_whole]}))
+        # PRD line 50: after the two tries comes one punctuation-only request, so the script has three cut-off
+        # answers; with only two, the third (answered with the echo) would rightly be accepted.
+        fake = service(three_part_model({"乙": [looks_whole, looks_whole, looks_whole]}))
         checkpoint = tmp_path / "c.json"
         result = _run(_proofreader(fake, chunk_chars=100), THREE, checkpoint)
         assert (result.unproofread_chunks, result.total_chunks) == (1, 3)
         assert content_chars(result.markdown) == content_chars(THREE)
         assert saved(checkpoint)["chunks"]["1"] == {"text": "乙" * 89, "ok": False}
         asked = [p for p in polish_prompts(fake) if chunk_of(p)[0] == "乙"]
-        assert len(asked) == 2
+        assert len(asked) == 3
         assert RETRY_NOTE_WORDS not in asked[0]
         assert RETRY_NOTE_WORDS in asked[1]
+        assert RETRY_NOTE_WORDS not in asked[2]
 
     def test_a_whole_second_attempt_after_a_cut_off_one_is_used(self, service, tmp_path):
         fake = service(in_turn([Reply(PROOFED, fields=CUT), Reply(PROOFED, fields=STOP)]))
@@ -1490,11 +1500,16 @@ class TestCutOffReplies:
             except ProofreadBlocked as exc:
                 result = exc
             for place, tries in attempts.items():
-                assert 1 <= len(tries) <= 2, (group, place, len(tries))
+                # PRD line 50: a third request (punctuation-only, no retry note) follows two cut-off answers.
+                assert 1 <= len(tries) <= 3, (group, place, len(tries))
                 assert RETRY_NOTE_WORDS not in tries[0][0]
-                if len(tries) == 2:
+                if len(tries) >= 2:
                     assert RETRY_NOTE_WORDS in tries[1][0]
-                ok[place] = any(not cut for _, cut in tries[:2])
+                if len(tries) == 3:
+                    assert RETRY_NOTE_WORDS not in tries[2][0]
+                    assert all(cut for _, cut in tries[:2])
+                ok[place] = any(not cut for _, cut in tries)
+                assert len(tries) == 3 or ok[place], (group, place)
             assert set(ok) == {"甲", "乙", "丙"}, group
             if not any(ok.values()):
                 assert isinstance(result, ProofreadBlocked), group
