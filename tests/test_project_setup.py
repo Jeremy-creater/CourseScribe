@@ -103,7 +103,7 @@ def test_package_starts_as_a_module():
         timeout=60,
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "CourseScribe 0.1.0"
+    assert done.stdout.strip() == "CourseScribe 0.1.1"
 
 
 def _imported_modules(path: Path) -> set[str]:

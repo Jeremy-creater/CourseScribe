@@ -2,6 +2,15 @@
 
 [中文说明见下方](#中文)
 
+## [0.1.1] - 2026-11-28
+
+Fixes found by transcribing real lessons. Download `CourseScribe-0.1.1-windows-x64.zip` or `CourseScribe-0.1.1-macos-arm64.zip`; settings, word lists and unfinished tasks from 0.1.0 carry over.
+
+### Fixed
+
+- The transcript no longer contains subtitle credit lines that were never said (such as "please like, subscribe and share…"), and the first half minute of a lesson is no longer lost to one. Such lines are removed wherever they appear.
+- The proofread transcript no longer leaves long passages without punctuation when the model fixed a misheard word in them: the passage is proofread again in smaller pieces, and a piece that still fails gets punctuation only, with the words unchanged.
+
 ## [0.1.0] - 2026-11-17
 
 First public release. Windows 11 and macOS (Apple silicon); the user interface is in Chinese.
@@ -26,6 +35,15 @@ Download `CourseScribe-0.1.0-windows-x64.zip` or `CourseScribe-0.1.0-macos-arm64
 ---
 
 ## 中文
+
+## [0.1.1] - 2026-11-28
+
+用真实课程实测后修的问题。下载 `CourseScribe-0.1.1-windows-x64.zip` 或 `CourseScribe-0.1.1-macos-arm64.zip`；0.1.0 的设置、听错词表和没做完的任务都会保留。
+
+### 修复
+
+- 文字稿里不再出现录音里没说过的字幕片尾话（如“请不吝点赞、订阅、转发……”），课程开头约半分钟也不再被它顶掉。这类话不论出现在哪里都会去掉。
+- 校对稿不再留下整段没有标点的文字（模型顺手改了听错的字时会这样）：这段会拆小重新校对，仍不行的小段只加标点，文字一字不改。
 
 ## [0.1.0] - 2026-11-17
 
