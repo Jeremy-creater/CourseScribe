@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import gc
 import logging
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -23,8 +24,23 @@ from coursescribe.segments import Segment
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000  # what the engine works on
-_INITIAL_PROMPT = "这是一节中文网课的录音，其中夹杂英文技术词汇。英文词汇保持英文原文，不要音译成中文。"
+# No prompt of any kind goes to the model. On real lessons an instruction prompt replaced the
+# first ~30 s with a subtitle credit line, and a list of English terms (hotwords) was itself
+# output in place of 30 s of speech, five times in one lesson. With no prompt neither happened
+# and English terms stayed English just as often.
+# Credit lines the model learned from video subtitles and sometimes outputs instead of speech.
+_CREDIT_LINES = (
+    re.compile(r"明镜与点点"),
+    re.compile(r"请不吝点赞"),
+    re.compile(r"点赞\s*订阅\s*转发"),
+    re.compile(r"字幕(由|提供|制作|志愿者)"),
+)
 _GPU_FAILURE_WORDS = ("cuda", "cublas", "cudnn", "out of memory", "gpu")
+
+
+def is_credit_line(text: str) -> bool:
+    """True for a subtitle credit line the model made up; real speech is never one."""
+    return any(pattern.search(text) for pattern in _CREDIT_LINES)
 
 
 def load_whisper(name: str, device: str):
@@ -215,7 +231,6 @@ class WhisperTranscriber:
         pieces, _ = engine.transcribe(
             samples[int(start_at * SAMPLE_RATE) :],
             language="zh",
-            initial_prompt=_INITIAL_PROMPT,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
             condition_on_previous_text=False,
@@ -223,7 +238,10 @@ class WhisperTranscriber:
         for piece in pieces:
             segment = Segment(piece.start + start_at, piece.end + start_at, piece.text.strip())
             try:
-                on_segment(segment)
+                if is_credit_line(segment.text):
+                    logger.info("Dropped a subtitle credit line the model made up at %.1f-%.1f s", segment.start, segment.end)
+                else:
+                    on_segment(segment)
                 self._last_end = segment.end
                 on_progress(segment.end, duration)
             except Exception:

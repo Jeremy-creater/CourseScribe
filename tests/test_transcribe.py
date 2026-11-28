@@ -92,12 +92,67 @@ def test_resuming_at_the_very_end_does_nothing():
 
 
 def test_engine_is_set_up_for_chinese_with_english_terms_and_skips_silence():
+    # PRD 转录和校对: no prompt goes to the model; on real lessons an instruction prompt and a
+    # list of English terms were each output in place of ~30 s of real speech.
     model = FakeModel()
     _run(_transcriber(model))
     assert model.options["language"] == "zh"
-    assert "英文" in model.options["initial_prompt"]
+    assert model.options.get("initial_prompt") is None
+    assert model.options.get("hotwords") is None
+    assert model.options.get("prefix") is None
     assert model.options["vad_filter"] is True
     assert model.options["condition_on_previous_text"] is False
+
+
+@pytest.mark.parametrize(
+    "credit",
+    [
+        "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
+        "请不吝点赞订阅转发打赏支持明镜与点点栏目",
+        "明镜与点点栏目",
+        "字幕由Amara.org社区提供",
+        "中文字幕志愿者 李宗盛",
+        "点赞 订阅 转发 打赏",
+    ],
+)
+def test_subtitle_credit_lines_never_reach_the_transcript(credit):
+    model = FakeModel([RawSegment(0.0, 30.0, credit), RawSegment(30.0, 32.0, "不同的人手里")])
+    segments, progress = _run(_transcriber(model))
+    assert [s.text for s in segments] == ["不同的人手里"]
+    assert progress[-1] == (32.0, 100.0)
+
+
+@pytest.mark.parametrize(
+    "speech",
+    [
+        "发个照片有人看有人这个点赞",
+        "记得订阅我们的课程",
+        "这个字幕要自己校对",
+        "有人点赞有人转发",
+    ],
+)
+def test_real_speech_about_likes_or_subtitles_is_kept(speech):
+    model = FakeModel([RawSegment(0.0, 2.0, speech)])
+    segments, _ = _run(_transcriber(model))
+    assert [s.text for s in segments] == [speech]
+
+
+def test_resume_point_moves_past_a_dropped_credit_line():
+    model = FakeModel([RawSegment(0.0, 30.0, "明镜与点点栏目")])
+    transcriber = _transcriber(model)
+    segments, progress = _run(transcriber)
+    assert segments == []
+    assert progress == [(30.0, 100.0)]
+    assert transcriber._last_end == 30.0
+
+
+def test_dropped_credit_lines_are_logged_without_their_text(caplog):
+    model = FakeModel([RawSegment(0.0, 30.0, "请不吝点赞订阅转发打赏支持明镜与点点栏目")])
+    with caplog.at_level(logging.INFO, logger="coursescribe.transcribe"):
+        _run(_transcriber(model))
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("0.0" in m and "30.0" in m for m in messages)
+    assert not any("明镜" in m for m in messages)
 
 
 def test_prefers_gpu_when_present():
