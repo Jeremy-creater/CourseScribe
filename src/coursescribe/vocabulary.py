@@ -162,10 +162,17 @@ def _replace(text: str, matches: Iterator[tuple[int, str]], spelling: dict[str, 
 
 def apply_fixes(text: str, vocabulary: Vocabulary) -> str:
     """Replace each misheard word once, in one pass; what is written in is never replaced again."""
+    return _fix_spans(text, vocabulary)[0]
+
+
+def _fix_spans(text: str, vocabulary: Vocabulary) -> tuple[str, list[tuple[int, int, int]]]:
+    """``apply_fixes`` and each replaced word as (start, end, written length), in the original's positions."""
     if not vocabulary.fixes:
-        return text
+        return text, []
     matcher = _matcher(vocabulary)
-    return _replace(text, matcher.scan(text), matcher.spelling)
+    matches = list(matcher.scan(text))
+    spans = [(index, index + len(heard), len(matcher.spelling[heard])) for index, heard in matches]
+    return _replace(text, iter(matches), matcher.spelling), spans
 
 
 def fix_reply(sent: str, reply: str, vocabulary: Vocabulary) -> str:

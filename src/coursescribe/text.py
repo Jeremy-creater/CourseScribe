@@ -149,7 +149,22 @@ _TERM_SPELLING = {seen: written for seen, written in _TERMS}
 
 def correct_terms(text: str) -> str:
     """Fix the spelling of known English terms in the built-in list."""
-    return _TERM_PATTERN.sub(lambda match: _TERM_SPELLING[match.group(0).lower()], text)
+    return _term_spans(text)[0]
+
+
+def _term_spans(text: str) -> tuple[str, list[tuple[int, int, int]]]:
+    """``correct_terms`` and each match as (start, end, written length), in the original's positions.
+
+    Every match is listed, even one already spelled right: its text is a term, not a place to cut.
+    """
+    spans: list[tuple[int, int, int]] = []
+
+    def written(match: re.Match) -> str:
+        spelling = _TERM_SPELLING[match.group(0).lower()]
+        spans.append((match.start(), match.end(), len(spelling)))
+        return spelling
+
+    return _TERM_PATTERN.sub(written, text), spans
 
 
 _TERMINATORS = "。！？!?…"

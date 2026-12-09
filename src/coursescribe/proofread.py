@@ -29,8 +29,8 @@ from coursescribe.ollama import (
     OllamaTimeout,
 )
 from coursescribe.pipeline import ProofreadBlocked, ProofreadResult
-from coursescribe.text import chunk_text, clean_fillers, clean_tics, content_chars, correct_terms, split_sentences
-from coursescribe.vocabulary import EMPTY, Vocabulary, apply_fixes, fix_reply
+from coursescribe.text import _term_spans, chunk_text, clean_fillers, clean_tics, content_chars, correct_terms, split_sentences
+from coursescribe.vocabulary import EMPTY, Vocabulary, _fix_spans, fix_reply
 
 logger = logging.getLogger(__name__)
 
@@ -149,11 +149,13 @@ def _alphanumerics(text: str) -> str:
     return "".join(ch for ch in text if ch.isalnum())
 
 
-def split_half(chunk: str) -> tuple[str, str] | None:
+def split_half(chunk: str, pauses: Iterable[int] | None = None) -> tuple[str, str] | None:
     """Cut ``chunk`` into two halves that join back to it exactly, or None if it cannot be cut.
 
-    The cut is the one nearest the middle (the earlier one on a tie) that does not fall inside
-    a run of ASCII letters and digits, so no English word or number is cut in two.
+    The cut is the pause in ``pauses`` nearest the middle that leaves both halves at least a
+    quarter of the chunk (PRD). Without one, it is the position nearest the middle. Either way it
+    never falls inside a run of ASCII letters and digits, so no English word or number is cut in
+    two, and a tie goes to the earlier position.
     """
     size = len(chunk)
     legal = [
@@ -163,8 +165,72 @@ def split_half(chunk: str) -> tuple[str, str] | None:
     ]
     if not legal:
         return None
-    best = min(legal, key=lambda at: (abs(2 * at - size), at))
+    usable = {
+        at
+        for at in (pauses or ())
+        if 0 < at < size
+        and not (_is_word_char(chunk[at - 1]) and _is_word_char(chunk[at]))
+        and 4 * at >= size
+        and 4 * (size - at) >= size
+    }
+    best = min(usable or legal, key=lambda at: (abs(2 * at - size), at))
     return chunk[:best], chunk[best:]
+
+
+_PAUSE_MARKS = frozenset("，。？！；")
+_ASCII_PAUSE_MARKS = frozenset(",?!;")  # a pause only when no English letter or digit follows: "1,000"
+
+
+def fixed_with_pauses(raw_chunk: str, vocabulary: Vocabulary) -> tuple[str, list[int]]:
+    """The text sent for one chunk, and the places in it where the speaker paused (PRD).
+
+    A pause is a line break of the transcript, or the place right after a comma, full stop,
+    question mark, exclamation mark or semicolon already in it. The positions follow the word
+    list's fixes and then the built-in spelling; one that falls strictly inside a fixed word is
+    dropped, and so is one that ends up inside an English word.
+    """
+    joined, line_ends = _join_lines_with_ends(raw_chunk)
+    pauses = set(line_ends) | _mark_pauses(joined)
+    fixed, spans = _fix_spans(joined, vocabulary)
+    moved = _carry(pauses, spans)
+    fixed, spans = _term_spans(fixed)
+    moved = _carry(moved, spans)
+    return fixed, sorted(
+        {
+            at
+            for at in moved
+            if 0 < at < len(fixed) and not (_is_word_char(fixed[at - 1]) and _is_word_char(fixed[at]))
+        }
+    )
+
+
+def _mark_pauses(text: str) -> set[int]:
+    return {
+        index + 1
+        for index, ch in enumerate(text)
+        if ch in _PAUSE_MARKS
+        or (ch in _ASCII_PAUSE_MARKS and (index + 1 == len(text) or not _is_word_char(text[index + 1])))
+    }
+
+
+def _carry(positions: Iterable[int], spans: list[tuple[int, int, int]]) -> list[int]:
+    """Positions after replacing each (start, end, new length) span; one strictly inside a span is dropped.
+
+    ``spans`` are sorted and do not overlap. A position at a span's start stays; one at its end
+    moves with it.
+    """
+    carried: list[int] = []
+    shift = 0
+    index = 0
+    for at in sorted(positions):
+        while index < len(spans) and spans[index][1] <= at:
+            start, end, written = spans[index]
+            shift += written - (end - start)
+            index += 1
+        if index < len(spans) and spans[index][0] < at:
+            continue
+        carried.append(at + shift)
+    return carried
 
 
 def _is_word_char(ch: str) -> bool:
@@ -386,11 +452,18 @@ def _needs_space(left: str, right: str) -> bool:
 
 
 def _join_lines(chunk: str) -> str:
+    return _join_lines_with_ends(chunk)[0]
+
+
+def _join_lines_with_ends(chunk: str) -> tuple[str, list[int]]:
+    """The lines joined, and where each line's text ends, before any space put in front of the next line."""
     joined = ""
+    ends: list[int] = []
     for line in chunk.splitlines():
         line = line.strip()
         joined += (" " if _needs_space(joined, line) else "") + line
-    return joined
+        ends.append(len(joined))
+    return joined, ends
 
 
 class OllamaProofreader:
@@ -455,7 +528,9 @@ class OllamaProofreader:
     def _run(self, text: str, model: str, checkpoint: Path, on_progress) -> ProofreadResult:
         cleaned = clean_fillers(clean_tics(text))
         # Fixes are looked for in joined lines, so a word split by a line break or a filler is found.
-        chunks = [self._fixed(c) for c in chunk_text(cleaned, self.chunk_chars) if content_chars(c)]
+        # The pauses are worked out again on every run and never stored, so the checkpoint is unchanged.
+        prepared = [fixed_with_pauses(c, self._vocabulary) for c in chunk_text(cleaned, self.chunk_chars) if content_chars(c)]
+        chunks = [fixed for fixed, _ in prepared]
         state = _load_state(checkpoint, _fingerprint(chunks, self.chunk_chars))
         if state.get("v") != _STATE_VERSION:
             # Saved before failed text took part in paragraphing: positions stored around a failed chunk
@@ -467,7 +542,7 @@ class OllamaProofreader:
         for index, chunk in enumerate(chunks):
             key = str(index)
             if key not in state["chunks"]:
-                state["chunks"][key] = self._proofread_chunk(chunk, model, index + 1, len(chunks))
+                state["chunks"][key] = self._proofread_chunk(chunk, model, index + 1, len(chunks), prepared[index][1])
                 atomic_write_json(checkpoint, state)
             on_progress(index + 1, len(chunks))
 
@@ -484,10 +559,6 @@ class OllamaProofreader:
         markdown = "\n\n".join(paragraphs)
         return ProofreadResult(f"{markdown}\n" if markdown else "", failed, len(chunks))
 
-    def _fixed(self, chunk: str) -> str:
-        """The text sent for one chunk: the user's fixes first, as they were written against the .txt."""
-        return correct_terms(apply_fixes(_join_lines(chunk), self._vocabulary))
-
     def _tidy_reply(self, sent: str, reply: str) -> str:
         """Rules again on the reply; each fix still counts once (PRD)."""
         cleaned = clean_fillers(clean_tics(_join_lines(reply)))
@@ -497,12 +568,12 @@ class OllamaProofreader:
         terms = self._vocabulary.all_terms()
         return _PROMPT + (_TERMS_NOTE.format(terms="、".join(terms)) if terms else "")
 
-    def _proofread_chunk(self, chunk: str, model: str, number: int, total: int) -> dict:
+    def _proofread_chunk(self, chunk: str, model: str, number: int, total: int, pauses: Iterable[int] = ()) -> dict:
         """One checkpoint entry: the chunk as a whole, or in pieces after two rejections (PRD).
 
         ``number`` and ``total`` only label the log lines, which carry positions and outcomes, never text.
         """
-        parts = self._pieces(chunk, model)
+        parts = self._pieces(chunk, model, list(pauses))
         _log_outcome(parts, number, total)
         if len(parts) == 1:
             return {"text": parts[0]["text"], "ok": parts[0]["ok"]}
@@ -511,15 +582,21 @@ class OllamaProofreader:
             text += (" " if _needs_space(text, part["text"]) else "") + part["text"]
         return {"text": text, "ok": all(part["ok"] for part in parts), "parts": parts}
 
-    def _pieces(self, piece: str, model: str) -> list[dict]:
-        """Proofread ``piece``; if both tries are rejected, each half of it in turn."""
+    def _pieces(self, piece: str, model: str, pauses: list[int]) -> list[dict]:
+        """Proofread ``piece``; if both tries are rejected, each half of it in turn.
+
+        ``pauses`` are positions in ``piece``; each half gets its own, counted from its own start.
+        """
         text = self._attempts(piece, model)
         if text is not None:
             return [{"text": text, "ok": True, "how": "model"}]
-        halves = split_half(piece) if len(piece) > _MIN_SPLIT_CHARS else None
+        halves = split_half(piece, pauses) if len(piece) > _MIN_SPLIT_CHARS else None
         if halves is None:
             return [self._last_resort(piece, model)]
-        return self._pieces(halves[0], model) + self._pieces(halves[1], model)
+        cut = len(halves[0])
+        return self._pieces(halves[0], model, [at for at in pauses if at < cut]) + self._pieces(
+            halves[1], model, [at - cut for at in pauses if at > cut]
+        )
 
     def _last_resort(self, piece: str, model: str) -> dict:
         """A smallest piece the model could not do: one request for punctuation only (PRD).
