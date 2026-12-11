@@ -2,6 +2,14 @@
 
 [中文说明见下方](#中文)
 
+## [0.1.2] - 2026-12-12
+
+Download `CourseScribe-0.1.2-windows-x64.zip` or `CourseScribe-0.1.2-macos-arm64.zip`; settings, word lists and unfinished tasks from earlier versions carry over.
+
+### Fixed
+
+- Fewer stray full stops in the middle of a sentence in the proofread transcript. When a passage has to be proofread again in smaller pieces, it is now cut where the speaker paused instead of in the middle of a sentence.
+
 ## [0.1.1] - 2026-11-28
 
 Fixes found by transcribing real lessons. Download `CourseScribe-0.1.1-windows-x64.zip` or `CourseScribe-0.1.1-macos-arm64.zip`; settings, word lists and unfinished tasks from 0.1.0 carry over.
@@ -35,6 +43,14 @@ Download `CourseScribe-0.1.0-windows-x64.zip` or `CourseScribe-0.1.0-macos-arm64
 ---
 
 ## 中文
+
+## [0.1.2] - 2026-12-12
+
+下载 `CourseScribe-0.1.2-windows-x64.zip` 或 `CourseScribe-0.1.2-macos-arm64.zip`；之前版本的设置、听错词表和没做完的任务都会保留。
+
+### 修复
+
+- 校对稿里句子中间多出来的句号少了。某段需要拆小重新校对时，现在在说话停顿的地方拆开，不再从句子中间切断。
 
 ## [0.1.1] - 2026-11-28
 
